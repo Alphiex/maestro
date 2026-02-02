@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AppKit
 
 // MARK: - Session Output View
 
@@ -256,13 +257,16 @@ struct LogEntryRow: View {
                 .foregroundColor(streamColor)
                 .frame(width: 30, alignment: .leading)
 
-            // Content
-            Text(entry.content)
+            // Content with clickable URLs
+            Text(attributedContent)
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(.white.opacity(0.9))
                 .textSelection(.enabled)
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
+                .environment(\.openURL, OpenURLAction { url in
+                    NSWorkspace.shared.open(url)
+                    return .handled
+                })
         }
         .padding(.vertical, 1)
     }
@@ -279,6 +283,82 @@ struct LogEntryRow: View {
         case .stderr: return .red
         case .system: return .blue
         }
+    }
+
+    /// Parses content and creates AttributedString with clickable URLs
+    private var attributedContent: AttributedString {
+        let content = entry.content
+
+        // URL pattern for detecting links
+        let urlPattern = #"https?://[^\s<>\"\'\)\]\}]+"#
+
+        guard let regex = try? NSRegularExpression(pattern: urlPattern, options: []) else {
+            var result = AttributedString(content)
+            result.foregroundColor = .white.opacity(0.9)
+            return result
+        }
+
+        let nsRange = NSRange(content.startIndex..., in: content)
+        let matches = regex.matches(in: content, options: [], range: nsRange)
+
+        // If no URLs found, return simple attributed string
+        guard !matches.isEmpty else {
+            var result = AttributedString(content)
+            result.foregroundColor = .white.opacity(0.9)
+            return result
+        }
+
+        // Build attributed string piece by piece
+        var result = AttributedString()
+        var lastEnd = content.startIndex
+
+        for match in matches {
+            guard let swiftRange = Range(match.range, in: content) else { continue }
+            let urlString = String(content[swiftRange])
+
+            // Clean up trailing punctuation that might have been captured
+            var cleanURL = urlString
+            while let last = cleanURL.last, [".", ",", ";", ":", "!", "?", ")"].contains(String(last)) {
+                cleanURL.removeLast()
+            }
+
+            guard let url = URL(string: cleanURL) else { continue }
+
+            // Add text before URL
+            if lastEnd < swiftRange.lowerBound {
+                var textBefore = AttributedString(String(content[lastEnd..<swiftRange.lowerBound]))
+                textBefore.foregroundColor = .white.opacity(0.9)
+                result.append(textBefore)
+            }
+
+            // Add the URL as a clickable link
+            var linkText = AttributedString(cleanURL)
+            linkText.link = url
+            linkText.foregroundColor = .blue
+            linkText.underlineStyle = .single
+            result.append(linkText)
+
+            // Add any trailing punctuation that was removed
+            let trailingCount = urlString.count - cleanURL.count
+            if trailingCount > 0 {
+                let trailingStart = content.index(swiftRange.lowerBound, offsetBy: cleanURL.count)
+                let trailingEnd = content.index(trailingStart, offsetBy: trailingCount)
+                var trailing = AttributedString(String(content[trailingStart..<trailingEnd]))
+                trailing.foregroundColor = .white.opacity(0.9)
+                result.append(trailing)
+            }
+
+            lastEnd = swiftRange.upperBound
+        }
+
+        // Add remaining text after last URL
+        if lastEnd < content.endIndex {
+            var remaining = AttributedString(String(content[lastEnd...]))
+            remaining.foregroundColor = .white.opacity(0.9)
+            result.append(remaining)
+        }
+
+        return result
     }
 }
 

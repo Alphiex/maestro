@@ -96,13 +96,163 @@ struct TerminalColorScheme {
     }
 }
 
+// MARK: - Drag Highlight Overlay View
+
+/// Overlay view to show visual feedback during drag operations
+/// We use a separate view since LocalProcessTerminalView's draw() is not open for override
+private class DragHighlightOverlay: NSView {
+    var isHighlighted = false {
+        didSet {
+            isHidden = !isHighlighted
+            needsDisplay = true
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        isHidden = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isHighlighted else { return }
+
+        // Draw semi-transparent overlay
+        NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+        bounds.fill()
+
+        // Draw border
+        NSColor.controlAccentColor.withAlphaComponent(0.8).setStroke()
+        let borderPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 6, yRadius: 6)
+        borderPath.lineWidth = 3
+        borderPath.stroke()
+    }
+}
+
 // MARK: - Custom Terminal View
 
 /// Custom terminal view that accepts first mouse click for immediate interaction
 /// This enables text selection and copy even when the window is not focused
+/// Supports drag and drop of images and files
 class MaestroTerminalView: LocalProcessTerminalView {
+
+    // Overlay view for drag highlight feedback
+    private var dragHighlightOverlay: DragHighlightOverlay?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setupDragAndDrop()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupDragAndDrop()
+    }
+
+    private func setupDragAndDrop() {
+        // Register for file drag types
+        registerForDraggedTypes([.fileURL, .URL, .png, .tiff])
+
+        // Create and add overlay view
+        let overlay = DragHighlightOverlay(frame: bounds)
+        overlay.autoresizingMask = [.width, .height]
+        addSubview(overlay)
+        dragHighlightOverlay = overlay
+
+        // Disable mouse reporting by default to enable native text selection
+        // This prioritizes text selection over terminal app mouse features (like TUI menus)
+        // Users can still interact with terminal apps via keyboard
+        allowMouseReporting = false
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true  // Accept clicks even when window is inactive
+    }
+
+    // MARK: - Drag and Drop Support
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let pasteboard = sender.draggingPasteboard
+
+        // Check if dragged items contain files
+        if pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+            // Show visual feedback
+            dragHighlightOverlay?.isHighlighted = true
+            return .copy
+        }
+        return []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dragHighlightOverlay?.isHighlighted = false
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        return true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dragHighlightOverlay?.isHighlighted = false
+
+        let pasteboard = sender.draggingPasteboard
+
+        // Read file URLs from pasteboard
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [
+            .urlReadingFileURLsOnly: true
+        ]) as? [URL] else {
+            return false
+        }
+
+        // Filter for image files (formats supported by Claude Code)
+        let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp"]
+        let imageURLs = urls.filter { url in
+            imageExtensions.contains(url.pathExtension.lowercased())
+        }
+
+        guard !imageURLs.isEmpty else {
+            // If no images, try to insert any file paths (escaped for shell)
+            if !urls.isEmpty {
+                let paths = urls.map { escapePathForShell($0.path) }.joined(separator: " ")
+                send(txt: paths)
+                return true
+            }
+            return false
+        }
+
+        // Insert image file paths into terminal
+        // Claude Code will recognize these and can display/process them
+        // Each path is properly escaped for shell handling
+        let imagePaths = imageURLs.map { escapePathForShell($0.path) }.joined(separator: " ")
+        send(txt: imagePaths)
+
+        return true
+    }
+
+    /// Escapes a file path for safe use in shell/terminal
+    /// Handles spaces and special characters by quoting with single quotes
+    /// Single quotes inside the path are escaped as '\''
+    private func escapePathForShell(_ path: String) -> String {
+        // If path has no special characters, return as-is
+        let specialChars = CharacterSet(charactersIn: " '\"\\$`!()[]{}|&;<>?*#~")
+        if path.unicodeScalars.allSatisfy({ !specialChars.contains($0) }) {
+            return path
+        }
+
+        // Escape single quotes and wrap in single quotes
+        // 'path with spaces' -> works
+        // 'path with '\'' quote' -> escapes single quote
+        let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        dragHighlightOverlay?.isHighlighted = false
     }
 
     // Intercept key equivalents so SwiftUI doesn't swallow Cmd+C/V
@@ -117,13 +267,16 @@ class MaestroTerminalView: LocalProcessTerminalView {
             return super.performKeyEquivalent(with: event)
         }
 
-        // Only handle if this terminal is the first responder
-        guard window?.firstResponder == self else {
+        // Only handle if this terminal is the first responder or contains the first responder
+        let isFirstResponder = window?.firstResponder == self
+        let containsFirstResponder = (window?.firstResponder as? NSView)?.isDescendant(of: self) ?? false
+        guard isFirstResponder || containsFirstResponder else {
             return super.performKeyEquivalent(with: event)
         }
 
         switch event.charactersIgnoringModifiers {
         case "c":
+            // Use SwiftTerm's copy which handles selection and pasteboard
             copy(self)
             return true
         case "v":
